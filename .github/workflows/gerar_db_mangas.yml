@@ -1,0 +1,117 @@
+name: Gerar base de dados de mangás
+
+on:
+  # Execução manual (aba Actions > Run workflow)
+  workflow_dispatch:
+    inputs:
+      paginas:
+        description: "Máx. de páginas do catálogo (vazio = todas)"
+        required: false
+        default: ""
+      limite_mangas:
+        description: "Máx. de mangás (vazio = todos)"
+        required: false
+        default: "20"
+      limite_capitulos:
+        description: "Máx. de capítulos por mangá (vazio = todos)"
+        required: false
+        default: "5"
+      detalhes:
+        description: "Abrir a página de cada mangá (descrição, géneros)"
+        type: boolean
+        default: true
+      imagens:
+        description: "Recolher links das páginas de cada capítulo"
+        type: boolean
+        default: true
+      delay:
+        description: "Segundos entre pedidos"
+        required: false
+        default: "1.0"
+      commit:
+        description: "Gravar o JSON no repositório"
+        type: boolean
+        default: false
+  # Execução automática: segundas-feiras às 03:00 UTC
+  schedule:
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: write   # só necessário se 'commit' estiver ativo
+
+concurrency:
+  group: gerar-db-mangas
+  cancel-in-progress: false
+
+jobs:
+  gerar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Dependências
+        run: pip install -r requirements.txt
+
+      # Guarda as páginas já descarregadas entre execuções (retoma e poupa pedidos)
+      - name: Cache das páginas
+        uses: actions/cache@v4
+        with:
+          path: .cache_mangas
+          key: mangas-cache-${{ github.run_id }}
+          restore-keys: mangas-cache-
+
+      - name: Gerar JSON
+        env:
+          PAGINAS: ${{ inputs.paginas }}
+          LIMITE_MANGAS: ${{ github.event_name == 'schedule' && '50' || inputs.limite_mangas }}
+          LIMITE_CAPITULOS: ${{ github.event_name == 'schedule' && '5' || inputs.limite_capitulos }}
+          DETALHES: ${{ github.event_name == 'schedule' && 'true' || inputs.detalhes }}
+          IMAGENS: ${{ github.event_name == 'schedule' && 'true' || inputs.imagens }}
+          DELAY: ${{ inputs.delay || '1.0' }}
+        run: |
+          ARGS=(--saida mangas_db.json --delay "$DELAY")
+          [ -n "$PAGINAS" ]          && ARGS+=(--paginas "$PAGINAS")
+          [ -n "$LIMITE_MANGAS" ]    && ARGS+=(--limite-mangas "$LIMITE_MANGAS")
+          [ -n "$LIMITE_CAPITULOS" ] && ARGS+=(--limite-capitulos "$LIMITE_CAPITULOS")
+          [ "$DETALHES" = "true" ]   && ARGS+=(--detalhes)
+          [ "$IMAGENS" = "true" ]    && ARGS+=(--imagens)
+          echo "python gerar_db_mangas.py ${ARGS[*]}"
+          python gerar_db_mangas.py "${ARGS[@]}"
+
+      - name: Resumo
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          d = json.load(open("mangas_db.json", encoding="utf-8"))
+          caps = [c for m in d["mangas"] for c in m["capitulos"]]
+          print("### Base de dados gerada")
+          print(f"- Mangás: **{d['total_mangas']}**")
+          print(f"- Capítulos: **{len(caps)}**")
+          print(f"- Páginas (imagens): **{sum(c['total_paginas'] for c in caps)}**")
+          print(f"- Capítulos sem páginas: **{sum(1 for c in caps if not c['paginas'])}**")
+          PY
+
+      - name: Publicar como artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: mangas_db
+          path: mangas_db.json
+          retention-days: 30
+
+      - name: Gravar no repositório
+        if: github.event_name == 'schedule' || inputs.commit
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add mangas_db.json
+          git diff --cached --quiet || git commit -m "chore: atualizar mangas_db.json"
+          git push

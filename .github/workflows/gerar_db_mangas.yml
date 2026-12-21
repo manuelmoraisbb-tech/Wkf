@@ -1,43 +1,44 @@
 name: Gerar base de dados de mangás
 
+# Coleta COMPLETA por etapas: cada execução trabalha até ~5h30 e guarda o progresso
+# (mangas_db.json) na cache; a execução seguinte continua de onde parou.
 on:
-  # Execução manual (aba Actions > Run workflow)
   workflow_dispatch:
     inputs:
-      paginas:
-        description: "Máx. de páginas do catálogo (vazio = todas)"
+      limite_mangas:
+        description: "Máx. de mangás (vazio = TODOS)"
         required: false
         default: ""
-      limite_mangas:
-        description: "Máx. de mangás (vazio = todos)"
-        required: false
-        default: "20"
       limite_capitulos:
-        description: "Máx. de capítulos por mangá (vazio = todos)"
+        description: "Máx. de capítulos por mangá (vazio = TODOS)"
         required: false
-        default: "5"
+        default: ""
       detalhes:
-        description: "Abrir a página de cada mangá (descrição, géneros)"
+        description: "Página de cada mangá (descrição, géneros, todos os capítulos)"
         type: boolean
         default: true
       imagens:
-        description: "Recolher links das páginas de cada capítulo"
+        description: "Links das páginas de cada capítulo"
         type: boolean
         default: true
+      generos_por_listagem:
+        description: "Géneros via /genre/<slug>/ (para mangás sem tags)"
+        type: boolean
+        default: true
+      comecar_do_zero:
+        description: "Ignorar o progresso guardado e recomeçar"
+        type: boolean
+        default: false
       delay:
         description: "Segundos entre pedidos"
         required: false
         default: "1.0"
-      commit:
-        description: "Gravar o JSON no repositório"
-        type: boolean
-        default: false
-  # Execução automática: segundas-feiras às 03:00 UTC
+  # Continua automaticamente todos os dias até a coleta ficar completa
   schedule:
-    - cron: "0 3 * * 1"
+    - cron: "0 3 * * *"
 
 permissions:
-  contents: write   # só necessário se 'commit' estiver ativo
+  contents: read
 
 concurrency:
   group: gerar-db-mangas
@@ -46,72 +47,71 @@ concurrency:
 jobs:
   gerar:
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 350
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
 
-      - name: Dependências
-        run: pip install -r requirements.txt
+      - run: pip install -r requirements.txt
 
-      # Guarda as páginas já descarregadas entre execuções (retoma e poupa pedidos)
-      - name: Cache das páginas
-        uses: actions/cache@v4
+      # Restaura o progresso da execução anterior (o JSON é o "ponto de retoma")
+      - name: Restaurar progresso
+        if: ${{ !inputs.comecar_do_zero }}
+        uses: actions/cache/restore@v4
         with:
-          path: .cache_mangas
-          key: mangas-cache-${{ github.run_id }}
-          restore-keys: mangas-cache-
+          path: mangas_db.json
+          key: mangas-db-restaurar
+          restore-keys: mangas-db-
 
-      - name: Gerar JSON
+      - name: Gerar JSON (até 5h30)
         env:
-          PAGINAS: ${{ inputs.paginas }}
-          LIMITE_MANGAS: ${{ github.event_name == 'schedule' && '50' || inputs.limite_mangas }}
-          LIMITE_CAPITULOS: ${{ github.event_name == 'schedule' && '5' || inputs.limite_capitulos }}
+          LIMITE_MANGAS: ${{ inputs.limite_mangas }}
+          LIMITE_CAPITULOS: ${{ inputs.limite_capitulos }}
           DETALHES: ${{ github.event_name == 'schedule' && 'true' || inputs.detalhes }}
           IMAGENS: ${{ github.event_name == 'schedule' && 'true' || inputs.imagens }}
+          GENEROS: ${{ github.event_name == 'schedule' && 'true' || inputs.generos_por_listagem }}
           DELAY: ${{ inputs.delay || '1.0' }}
         run: |
-          ARGS=(--saida mangas_db.json --delay "$DELAY")
-          [ -n "$PAGINAS" ]          && ARGS+=(--paginas "$PAGINAS")
+          ARGS=(--saida mangas_db.json --delay "$DELAY" --continuar --sem-cache --compacto --tempo-max 330)
           [ -n "$LIMITE_MANGAS" ]    && ARGS+=(--limite-mangas "$LIMITE_MANGAS")
           [ -n "$LIMITE_CAPITULOS" ] && ARGS+=(--limite-capitulos "$LIMITE_CAPITULOS")
           [ "$DETALHES" = "true" ]   && ARGS+=(--detalhes)
           [ "$IMAGENS" = "true" ]    && ARGS+=(--imagens)
+          [ "$GENEROS" = "true" ]    && ARGS+=(--generos-por-listagem)
           echo "python gerar_db_mangas.py ${ARGS[*]}"
           python gerar_db_mangas.py "${ARGS[@]}"
 
+      - name: Guardar progresso
+        if: always() && hashFiles('mangas_db.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: mangas_db.json
+          key: mangas-db-${{ github.run_id }}
+
       - name: Resumo
+        if: always() && hashFiles('mangas_db.json') != ''
         run: |
           python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
           d = json.load(open("mangas_db.json", encoding="utf-8"))
           caps = [c for m in d["mangas"] for c in m["capitulos"]]
-          print("### Base de dados gerada")
-          print(f"- Mangás: **{d['total_mangas']}**")
-          print(f"- Capítulos: **{len(caps)}**")
-          print(f"- Páginas (imagens): **{sum(c['total_paginas'] for c in caps)}**")
-          print(f"- Capítulos sem páginas: **{sum(1 for c in caps if not c['paginas'])}**")
+          falta = sum(1 for m in d["mangas"] if m["total_capitulos"] != len(m["capitulos"])
+                      or any(not c["paginas"] for c in m["capitulos"]))
+          print("### Base de dados")
+          print(f"- Mangás: **{d['total_mangas']}**  |  Capítulos: **{len(caps)}**  |  "
+                f"Páginas: **{sum(c['total_paginas'] for c in caps)}**")
+          print(f"- Mangás ainda incompletos: **{falta}** "
+                + ("(a próxima execução continua)" if falta else "(coleta completa)"))
           PY
 
-      - name: Publicar como artefacto
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('mangas_db.json') != ''
         with:
           name: mangas_db
           path: mangas_db.json
           retention-days: 30
-
-      - name: Gravar no repositório
-        if: github.event_name == 'schedule' || inputs.commit
-        run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add mangas_db.json
-          git diff --cached --quiet || git commit -m "chore: atualizar mangas_db.json"
-          git push

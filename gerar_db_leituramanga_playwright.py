@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Leitura Manga - Playwright
-- Catalogo: requests (1609 mangas)
-- Detalhe: requests (titulo, poster, descricao, generos)
-- Capitulos / imagens: Playwright (browser real resolve os hashes do CDN)
-  Antigo: cdn/.../one-piece/capitulo-960/page-4.webp
-  Novo:   cdn/.../6b2776.../6b3076.../page-e15a...-4.webp
+Leitura Manga - Playwright FINAL CORRIGIDO (404)
+- Catalogo: requests
+- Detalhe: requests
+- Capitulos: Playwright, pagina nova por capitulo
+- 404: NAO tenta de novo, marca erro="404"
+- Retry 3x so se falhar a carregar (sem-lista / erro)
+- Valida com o "N paginas" que o proprio site mostra no body
+- --refazer-120: refaz mangas que tenham algum capitulo com 120
 
 Uso:
   pip install playwright requests beautifulsoup4
   playwright install chromium
   python3 gerar_db_leituramanga_playwright.py --limite-mangas 1 --limite-capitulos 1 --saida teste.json
+  python3 gerar_db_leituramanga_playwright.py --continuar --refazer-120 --saida mangas_db.json
 """
 import argparse, json, re, sys, time, random
 from pathlib import Path
@@ -174,6 +177,7 @@ def parse_detalhe(soup, manga):
     except: pass
     return info
 
+# ---------------- CORRIGIDO 404 ----------------
 class LeitorPlaywright:
     def __init__(self, headless=True):
         from playwright.sync_api import sync_playwright
@@ -182,40 +186,76 @@ class LeitorPlaywright:
         self.ctx = self.browser.new_context(
             user_agent="Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
             viewport={"width": 412, "height": 915}, locale="pt-BR")
-        self.page = self.ctx.new_page()
     def fechar(self):
         try: self.browser.close()
         except: pass
         try: self._pw.stop()
         except: pass
-    def extrair_capitulo(self, url, timeout=60000):
-        print(f"    [playwright] {url}", file=sys.stderr)
+    def _ler_imagens(self, page):
+        return page.evaluate("""() => {
+            const out = [], v = new Set();
+            const apanha = (lista) => lista.forEach(img => {
+                const s = img.currentSrc || img.src || img.getAttribute('data-src') || '';
+                if (s.includes('cdn.leituramanga.net') && !s.includes('cover-') && !s.includes('logo') && !v.has(s)) { v.add(s); out.push(s); }
+            });
+            apanha(document.querySelectorAll('#chapter-image-list img'));
+            if (!out.length) apanha(document.querySelectorAll('img'));
+            return out;
+        }""")
+    def _extrair_uma_vez(self, page, url):
+        # Devolve (paginas, status, erro)
+        resp = page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        status = resp.status if resp else 0
+        if status in (404, 410):
+            return [], status, "404"
+        if "404 - Página não encontrada" in page.title():
+            return [], 404, "404"
         try:
-            self.page.goto(url, wait_until="domcontentloaded", timeout=timeout)
-            try: self.page.wait_for_selector("#chapter-image-list img", timeout=30000)
-            except Exception: pass
-            for _ in range(30):
-                self.page.evaluate("window.scrollBy(0, window.innerHeight)")
-                self.page.wait_for_timeout(350)
-                if self.page.evaluate("window.innerHeight + window.scrollY >= document.body.scrollHeight - 500"):
-                    break
-            self.page.wait_for_timeout(1200)
-            imgs = self.page.evaluate("""() => {
-                const out = [], vistos = new Set();
-                const apanha = (lista) => lista.forEach(img => {
-                    const src = img.currentSrc || img.src || img.getAttribute('data-src') || '';
-                    if (src.includes('cdn.leituramanga.net') && !src.includes('cover-') && !src.includes('logo') && !vistos.has(src)) {
-                        vistos.add(src); out.push(src);
-                    }
-                });
-                apanha(document.querySelectorAll('#chapter-image-list img'));
-                if (!out.length) apanha(document.querySelectorAll('img'));
-                return out;
+            page.wait_for_selector("#chapter-image-list img", timeout=30000)
+        except Exception:
+            return [], status, "sem-lista"
+        for _ in range(30):
+            page.evaluate("window.scrollBy(0, window.innerHeight)")
+            page.wait_for_timeout(350)
+            if page.evaluate("window.innerHeight + window.scrollY >= document.body.scrollHeight - 500"):
+                break
+        page.wait_for_timeout(1200)
+        imgs1 = self._ler_imagens(page)
+        page.wait_for_timeout(800)
+        imgs2 = self._ler_imagens(page)
+        if len(imgs1) != len(imgs2):
+            print(f"    [playwright] contagem instavel {len(imgs1)} -> {len(imgs2)}, a usar a maior", file=sys.stderr)
+        imgs = imgs1 if len(imgs1) >= len(imgs2) else imgs2
+        try:
+            esperado = page.evaluate("""() => {
+                const m = document.body.innerText.match(/(\\d+)\\s*páginas/);
+                return m ? parseInt(m[1]) : null;
             }""")
-            return [{"page": i + 1, "url": u} for i, u in enumerate(imgs)]
-        except Exception as e:
-            print(f"    [playwright] ERRO {url}: {e}", file=sys.stderr)
-            return []
+            if esperado is not None and len(imgs) != esperado:
+                print(f"    [playwright] AVISO: contei {len(imgs)}, site diz {esperado}", file=sys.stderr)
+        except Exception:
+            pass
+        return [{"page": i + 1, "url": u} for i, u in enumerate(imgs)], status, None
+    def extrair_capitulo(self, url, tentativas=3):
+        print(f"    [playwright] {url}", file=sys.stderr)
+        for t in range(1, tentativas + 1):
+            page = self.ctx.new_page()
+            try:
+                paginas, status, erro = self._extrair_uma_vez(page, url)
+                if erro == "404":
+                    print(f"    [playwright] 404 - capitulo nao existe, nao tentar de novo", file=sys.stderr)
+                    return [], "404"
+                if paginas:
+                    return paginas, None
+                print(f"    [playwright] 0 paginas (status {status}, erro {erro}), tentativa {t}/{tentativas}", file=sys.stderr)
+            except Exception as e:
+                print(f"    [playwright] ERRO {url}: {e} (tentativa {t}/{tentativas})", file=sys.stderr)
+            finally:
+                try: page.close()
+                except: pass
+            if t < tentativas:
+                time.sleep(3 * t)
+        return [], "falhou-3x"
 
 def carregar_existente(path):
     p = Path(path)
@@ -228,6 +268,9 @@ def gravar(path, db, compacto=False):
     p = Path(path); tmp = Path(str(p) + ".tmp")
     tmp.write_text(json.dumps(db, ensure_ascii=False, separators=(",", ":") if compacto else None, indent=None if compacto else 2), encoding="utf-8")
     tmp.replace(p)
+
+def tem_120_suspeito(manga):
+    return any(c.get("total_paginas") == 120 for c in manga.get("capitulos", []))
 
 def main():
     ap = argparse.ArgumentParser()
@@ -243,6 +286,7 @@ def main():
     ap.add_argument("--so-catalogo", action="store_true")
     ap.add_argument("--sem-imagens", action="store_true")
     ap.add_argument("--mostrar", action="store_true")
+    ap.add_argument("--refazer-120", action="store_true")
     args = ap.parse_args()
     fonte = Fonte(args.delay, not args.sem_cache)
     catalogo = coletar_catalogo(fonte, args.paginas)
@@ -260,9 +304,12 @@ def main():
         for i, m in enumerate(lista, 1):
             antigo = existentes.get(m["slug"], {})
             if antigo and antigo.get("capitulos") and any(c.get("paginas") for c in antigo["capitulos"]):
-                feitos[m["slug"]] = antigo
-                continue
-            print(f"[{i}/{len(lista)}] {m['titulo']}", file=sys.stderr)
+                if not (args.refazer_120 and tem_120_suspeito(antigo)):
+                    feitos[m["slug"]] = antigo
+                    continue
+                print(f"[{i}/{len(lista)}] {m['titulo']} - REFAZER (tinha 120 suspeito)", file=sys.stderr)
+            else:
+                print(f"[{i}/{len(lista)}] {m['titulo']}", file=sys.stderr)
             s = fonte.soup(m["url"])
             detalhe = parse_detalhe(s, m)
             if not detalhe["capitulos"]: detalhe["capitulos"] = m.get("recentes", [])
@@ -270,15 +317,15 @@ def main():
             caps_antigos = {c["url"]: c for c in antigo.get("capitulos", [])}
             alvo = detalhe["capitulos"][:args.limite_capitulos] if args.limite_capitulos else detalhe["capitulos"]
             for c in alvo:
-                if c["url"] in caps_antigos and caps_antigos[c["url"]].get("paginas"):
+                if c["url"] in caps_antigos and caps_antigos[c["url"]].get("paginas") and caps_antigos[c["url"]].get("total_paginas") != 120:
                     caps.append(caps_antigos[c["url"]]); continue
-                paginas = []
+                paginas, erro = [], None
                 if leitor:
-                    paginas = leitor.extrair_capitulo(c["url"])
+                    paginas, erro = leitor.extrair_capitulo(c["url"])
                 caps.append({"manga": detalhe["titulo"] or m["titulo"], "capitulo": c.get("capitulo"),
                              "titulo": c.get("titulo"), "url": c["url"],
-                             "total_paginas": len(paginas), "paginas": paginas})
-                print(f"    capitulo {c.get('capitulo')}: {len(paginas)} paginas", file=sys.stderr)
+                             "total_paginas": len(paginas), "paginas": paginas, "erro": erro})
+                print(f"    capitulo {c.get('capitulo')}: {len(paginas)} paginas erro={erro}", file=sys.stderr)
             usados = {x["url"] for x in caps}
             for old in caps_antigos.values():
                 if old.get("url") not in usados: caps.append(old)

@@ -1,0 +1,78 @@
+name: scrape-leituramanga
+
+on:
+  workflow_dispatch:
+    inputs:
+      limite_mangas:
+        description: "Quantos mangas (0 = todos)"
+        required: false
+        default: "5"
+      limite_capitulos:
+        description: "Quantos capitulos por manga (0 = todos do detalhe)"
+        required: false
+        default: "1"
+      saida:
+        description: "Ficheiro de saida"
+        required: false
+        default: "mangas_db.json"
+  schedule:
+    - cron: "0 3 * * 0"
+
+permissions:
+  contents: write
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install deps + Chromium
+        run: |
+          pip install playwright requests beautifulsoup4
+          playwright install chromium --with-deps
+
+      - name: Restore catalogo + db anterior
+        uses: actions/cache@v4
+        with:
+          path: |
+            catalogo.json
+            mangas_db.json
+            .cache_leituramanga
+          key: leituramanga-${{ github.run_id }}
+          restore-keys: leituramanga-
+
+      - name: Scrape
+        run: |
+          python3 gerar_db_leituramanga_playwright.py \
+            --limite-mangas ${{ inputs.limite_mangas || 5 }} \
+            --limite-capitulos ${{ inputs.limite_capitulos || 1 }} \
+            --saida ${{ inputs.saida || 'mangas_db.json' }} \
+            --continuar --compacto --salvar-a-cada 5
+
+      - name: Upload JSON como artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mangas_db
+          path: |
+            mangas_db.json
+            catalogo.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Commit JSON de volta ao repo
+        if: success()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add mangas_db.json catalogo.json || true
+          git diff --cached --quiet || git commit -m "scrape: $(date -u +%Y-%m-%dT%H:%M:%SZ) - ${{ inputs.limite_mangas || 5 }} mangas"
+          git push || echo "nada para push / conflito - usa o artifact"

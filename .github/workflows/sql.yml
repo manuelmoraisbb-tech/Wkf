@@ -1,4 +1,4 @@
-name: Testar MySQL
+name: Testar   MySQL
 on: workflow_dispatch
 
 jobs:

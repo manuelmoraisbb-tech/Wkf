@@ -1,0 +1,16 @@
+name: Testar MySQL
+on: workflow_dispatch
+
+jobs:
+  testar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ligar à base de dados
+        env:
+          DB_HOST: ${{ secrets.DB_HOST }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_NAME: ${{ secrets.DB_NAME }}
+          MYSQL_PWD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          mysql -h "$DB_HOST" -u "$DB_USER" --connect-timeout=20 \
+            "$DB_NAME" -e "SELECT 1"

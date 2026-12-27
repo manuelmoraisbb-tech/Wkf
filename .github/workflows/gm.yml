@@ -1,0 +1,61 @@
+name: Gerar base de dados de mangás
+
+on:
+  workflow_dispatch:
+    inputs:
+      limite_mangas:
+        description: 'Máximo de mangás (0 = sem limite)'
+        required: false
+        default: '0'
+        type: string
+      limite_capitulos:
+        description: 'Máximo de capítulos por mangá (0 = sem limite)'
+        required: false
+        default: '0'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  gerar-base:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Instalar dependências
+        run: python -m pip install --upgrade pip requests beautifulsoup4
+
+      - name: Executar extração
+        env:
+          LIMITE_MANGAS: ${{ inputs.limite_mangas }}
+          LIMITE_CAPITULOS: ${{ inputs.limite_capitulos }}
+        run: |
+          ARGS=(--detalhes --imagens --continuar --compacto --saida mangas_db.json)
+          if [[ "$LIMITE_MANGAS" =~ ^[0-9]+$ ]] && [[ "$LIMITE_MANGAS" -gt 0 ]]; then
+            ARGS+=(--limite-mangas "$LIMITE_MANGAS")
+          fi
+          if [[ "$LIMITE_CAPITULOS" =~ ^[0-9]+$ ]] && [[ "$LIMITE_CAPITULOS" -gt 0 ]]; then
+            ARGS+=(--limite-capitulos "$LIMITE_CAPITULOS")
+          fi
+          python gerar_db_leituramanga.py "${ARGS[@]}"
+
+      - name: Validar JSON gerado
+        run: python -m json.tool mangas_db.json > /dev/null
+
+      - name: Disponibilizar base de dados
+        uses: actions/upload-artifact@v4
+        with:
+          name: mangas-db
+          path: mangas_db.json
+          if-no-files-found: error
+          retention-days: 30
